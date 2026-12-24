@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WallLive</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1260px;background:#101316;color:#f5f6f7;font:15px/1.5 system-ui,sans-serif;padding:0 4% 60px}header,.row,.bar{display:flex;align-items:center;gap:10px}header,.bar{justify-content:space-between}header{height:88px;border-bottom:1px solid #303539;margin-bottom:36px}b{font-size:23px;letter-spacing:-1px}b span,small,#note{color:#a1e9be}h1,h2,p{margin:0}h1{font-size:30px;letter-spacing:-1px}h2{font-size:20px;margin-bottom:20px}main{display:grid;grid-template-columns:1fr 355px;gap:34px}section,select,input{min-width:0}aside,article{background:#1b2025;border:1px solid #30383f;border-radius:20px;padding:22px;align-self:start}button,select,input{color:inherit;background:#292f36;border:1px solid #384149;border-radius:10px;padding:11px 14px;font:inherit;font-size:14px}button{cursor:pointer;font-weight:600;white-space:nowrap}button:hover{filter:brightness(1.2)}button:disabled{opacity:.5;cursor:default}.primary{background:#a1e9be;color:#10271e;border-color:transparent}.wide,select{width:100%}input[type=checkbox]{accent-color:#a1e9be;width:18px;height:18px}label{display:block;color:#bbc4ca;font-size:14px;margin:18px 0 7px}.muted,footer{color:#9ba6af;font-size:13px}#note{margin:18px 0;overflow-wrap:anywhere;min-height:22px}.url{margin:18px 0 8px}#grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(205px,1fr));gap:16px}article{padding:10px;border-radius:15px;overflow:hidden}article img{width:100%;aspect-ratio:16/10;object-fit:cover;border-radius:9px;display:block}article p{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin:10px 0}article button{padding:7px 12px}.active{border-color:#a1e9be}#empty{text-align:center;border:1px dashed #46515b;border-radius:18px;padding:50px 12px;color:#aab4bc}#empty svg{width:195px;max-width:75%}#empty h2{color:white;margin:14px 0 4px}#slots .row{margin-bottom:9px;gap:5px}#slots input,#slots select,#slots button{padding:9px 6px}#slots input{width:104px;flex-shrink:0;color-scheme:dark}#autoRow{margin:25px 0 18px;border-top:1px solid #34393d;padding-top:20px}footer{margin-top:15px}#status{border-left:2px solid #a1e9be;padding-left:10px;margin-bottom:24px;overflow-wrap:anywhere}#timer input{width:100%}[hidden]{display:none!important}@media(max-width:900px){main{grid-template-columns:1fr}.bar{flex-wrap:wrap}header{height:70px;margin-bottom:20px}}
+</style>
+<header><b>◩ &nbsp;Wall<span>Live</span></b><button id="quit">Завершить работу</button></header>
+<main><section>
+<div class="bar"><h1>Коллекция <small id="count"></small></h1><div class="row"><button id="folder">＋ Папка</button><button class="primary" id="files">＋ Добавить обои</button></div></div>
+<input hidden id="picker" type="file" accept="image/*" multiple><input hidden id="directory" type="file" webkitdirectory multiple>
+<form id="link" class="row url"><input class="wide" type="url" required id="url" placeholder="Прямая ссылка на изображение" aria-label="Ссылка"><button>Загрузить</button></form>
+<p class="muted">PNG, JPEG, SVG, GIF, WebP и BMP · до 32 МиБ · GIF без анимации</p>
+<p id="note" role="status"></p>
+<div id="empty"><svg viewBox="0 0 220 124"><defs><linearGradient id="sky" x2="0" y2="1"><stop stop-color="#37567d"/><stop offset="1" stop-color="#ffcaa1"/></linearGradient><clipPath id="frame"><rect width="220" height="124" rx="14"/></clipPath></defs><g clip-path="url(#frame)"><rect width="220" height="124" fill="url(#sky)"/><circle cx="148" cy="50" r="23" fill="#ffe5b6"/><path fill="#4a6672" d="M0 91L54 40 95 76 121 62 180 98 220 73V124H0"/><path fill="#214854" d="M0 62L102 112 192 61 220 85V124H0"/><path fill="#122d35" d="M0 89Q83 128 220 80V124H0"/></g></svg><h2>Добавьте первые обои</h2>Выберите файлы, папку или вставьте ссылку выше.</div>
+<div id="grid"></div></section>
+<aside><h2>Смена обоев</h2><p id="status"></p>
+<form id="settings"><label for="mode">Режим</label><select id="mode"><option value="off">Вручную</option><option value="timer">По таймеру</option><option value="clock">По расписанию</option></select>
+<div id="timer" hidden><label for="minutes">Интервал в минутах · от 1 до 10 080</label><input id="minutes" type="number" min="1" max="10080" required><footer>По порядку добавления, затем с начала.</footer></div>
+<div id="clock" hidden><label>Ежедневно · местное время</label><div id="slots"></div><button type="button" class="wide" id="add">＋ Добавить время</button></div>
+<label id="autoRow" class="row"><input type="checkbox" id="auto">Запускать при входе в систему</label>
+<button class="primary wide">Сохранить настройки</button></form>
+<footer>Вкладку можно закрыть. Чтобы снова открыть настройки, запустите WallLive из меню приложений.</footer></aside></main>
+<script>
+const $=id=>document.getElementById(id)
+let data, pics=[], dirty=false
+async function api(route,body){
+ const r=await fetch(route,{method:'POST',headers:{'X-WallLive':'1'},body})
+ if(!r.ok)throw Error(await r.text())
+ return route.startsWith('import')?null:r.json()
+}
+function note(msg){$('note').textContent=msg}
+window.onunhandledrejection=e=>note(e.reason.message)
+function button(text,fn){let b=document.createElement('button');b.type='button';b.textContent=text;b.onclick=fn;return b}
+function modes(){
+ $('timer').hidden=$('mode').value!='timer';$('minutes').disabled=$('timer').hidden
+ $('clock').hidden=$('mode').value!='clock'
+ $('add').disabled=$('slots').childElementCount>=10||!pics.length
+}
+function options(select,id){
+ select.replaceChildren(...pics.map(p=>new Option(p.Name,p.ID)))
+ if(id)select.value=id
+}
+function slot(v){
+ const row=document.createElement('div'), t=document.createElement('input'),s=document.createElement('select')
+ row.className='row';t.type='time';t.value=v?.Time||['05:00','12:00','17:00','00:00'][$('slots').childElementCount]||'09:00'
+ t.required=true;s.required=true;options(s,v?.ID)
+ row.append(t,s,button('✕',()=>{row.remove();dirty=true;modes()}));$('slots').append(row);modes()
+}
+function showStatus(){
+ const p=pics.find(p=>p.ID===data.Current)
+ $('status').textContent=(p?p.Name:'Обои ещё не выбраны')+(data.Mode==='timer'&&data.Next?' · смена '+new Date(data.Next*1000).toLocaleString('ru-RU'):'')
+}
+function render(d,reset=false){
+ data=d;pics=d.Pictures||[];showStatus()
+ if(reset){
+ $('mode').value=d.Mode;$('minutes').value=d.Minutes;$('auto').checked=d.Auto
+ $('slots').replaceChildren();(d.Slots||[]).forEach(slot);dirty=false
+ }else document.querySelectorAll('#slots select').forEach(s=>options(s,s.value))
+ modes();$('count').textContent=pics.length||'';$('empty').hidden=!!pics.length
+ $('grid').replaceChildren()
+ for(const p of pics){
+ const card=document.createElement('article'),img=new Image(),title=document.createElement('p'),row=document.createElement('div')
+ img.loading='lazy';img.src='image?id='+p.ID;img.alt=p.Name;title.textContent=title.title=p.Name;row.className='bar'
+ if(d.Current===p.ID)card.className='active'
+ row.append(button(d.Current===p.ID?'✓ Установлено':'Установить',async()=>{render(await api('apply?id='+p.ID));note(data.Message)}),
+ button('Удалить',async()=>{if(confirm('Удалить из коллекции «'+p.Name+'»?')){render(await api('remove?id='+p.ID),!dirty);note(data.Message)}}))
+ card.append(img,title,row);$('grid').append(card)
+ }
+}
+$('mode').onchange=modes;$('settings').oninput=()=>dirty=true
+$('add').onclick=()=>{slot();dirty=true}
+$('settings').onsubmit=async e=>{
+ e.preventDefault()
+ const Slots=Array.from($('slots').children,r=>({Time:r.children[0].value,ID:r.children[1].value}))
+ render(await api('settings',JSON.stringify({Slots,Minutes:Number($('minutes').value)||30,Mode:$('mode').value,Auto:$('auto').checked})),true);note(data.Message)
+}
+$('files').onclick=()=>$('picker').click();$('folder').onclick=()=>$('directory').click()
+$('picker').onchange=$('directory').onchange=async e=>{
+ const files=Array.from(e.target.files).filter(f=>/\.(jpe?g|png|gif|webp|bmp|svg)$/i.test(f.name))
+ e.target.value='';let errors=[],i=0
+ for(const f of files){note('Импорт '+(++i)+' из '+files.length)
+ try{await api('import?name='+encodeURIComponent(f.name),f)}catch(err){errors.push(f.name+' — '+err.message)}}
+ render(await api('state'));note(!files.length?'Нет подходящих файлов':errors.length?'Ошибок: '+errors.length+'. '+errors[0]:'Импорт завершён. Повторы пропущены.')
+}
+$('link').onsubmit=async e=>{e.preventDefault();note('Загрузка…');await api('import?url',$('url').value);$('url').value='';render(await api('state'));note('Загрузка завершена')}
+$('quit').onclick=async()=>{await api('quit');clearInterval(poll);document.body.textContent='WallLive остановлен. Вкладку можно закрыть.'}
+api('state').then(d=>{render(d,true);note(d.Message)})
+const poll=setInterval(async()=>{if(document.hidden||!data)return
+ const d=await api('state');if(d.Message!==data.Message)note(d.Message)
+ if(d.Current!==data.Current||d.Next!==data.Next)render(d)
+ else data=d
+},5000)
+</script></html>

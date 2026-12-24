@@ -1,0 +1,19 @@
+name: walllive
+arch: amd64
+platform: linux
+version: "${VERSION}"
+maintainer: WallLive contributors
+description: Desktop wallpaper scheduler for GNOME, Cinnamon, Plasma and Xfce
+section: utils
+priority: optional
+depends:
+  - xdg-utils
+contents:
+  - src: build/walllive
+    dst: /usr/bin/walllive
+    file_info:
+      mode: 0755
+  - src: packaging/walllive.desktop
+    dst: /usr/share/applications/walllive.desktop
+  - src: packaging/walllive.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/walllive.svg

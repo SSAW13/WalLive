@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=WallLive
+Comment=Wallpaper scheduler
+Comment[ru]=Автоматическая смена обоев
+Icon=walllive
+Exec=/usr/bin/walllive
+Terminal=false
+Categories=Settings;DesktopSettings;

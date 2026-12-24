@@ -1,0 +1,98 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"image"
+	"image/gif"
+	"image/jpeg"
+	"image/png"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestDaily(t *testing.T) {
+	s := State{Settings: Settings{Mode: "clock", Slots: []Slot{{"17:00", "b"}, {"05:00", "a"}}}, Pictures: []Picture{{ID: "a"}, {ID: "b"}}}
+	for _, v := range []struct {
+		hour      int
+		want, key string
+	}{{0, "b", "2026-12-23 17:00"}, {5, "a", "2026-12-24 05:00"}, {16, "a", "2026-12-24 05:00"}, {17, "b", "2026-12-24 17:00"}} {
+		now := time.Date(2026, 12, 24, v.hour, 0, 0, 0, time.Local)
+		id, key := s.due(now)
+		if id != v.want || key != v.key {
+			t.Fatal(id, key)
+		}
+		s.Last = key
+		if id, _ = s.due(now); id != "" {
+			t.Fatal("repeated")
+		}
+		s.Last = ""
+	}
+}
+
+func TestTimer(t *testing.T) {
+	s := State{Settings: Settings{Mode: "timer"}, Current: "b", Next: 60, Pictures: []Picture{{ID: "a"}, {ID: "b"}}}
+	if id, _ := s.due(time.Unix(59, 0)); id != "" {
+		t.Fatal(id)
+	}
+	if id, _ := s.due(time.Unix(60, 0)); id != "a" {
+		t.Fatal(id)
+	}
+}
+
+func TestLimits(t *testing.T) {
+	s := State{Pictures: []Picture{{ID: "a"}}}
+	c := Settings{Mode: "clock", Minutes: 1}
+	for i := 0; i <= 10; i++ {
+		c.Slots = append(c.Slots, Slot{fmt.Sprintf("%02d:00", i), "a"})
+		if (s.validate(c) == nil) != (i < 10) {
+			t.Fatal(i)
+		}
+	}
+	c.Slots = []Slot{{"00:00", "a"}, {"00:00", "a"}}
+	if s.validate(c) == nil {
+		t.Fatal("duplicate")
+	}
+}
+
+func TestFormats(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	var b bytes.Buffer
+	for _, encode := range []func() error{func() error { return png.Encode(&b, img) }, func() error { return jpeg.Encode(&b, img, nil) }, func() error { return gif.Encode(&b, img, nil) }} {
+		b.Reset()
+		if e := encode(); e != nil {
+			t.Fatal(e)
+		}
+		if _, e := decode(b.Bytes()); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if _, e := decode([]byte("bad")); e == nil {
+		t.Fatal("invalid")
+	}
+}
+
+func TestImport(t *testing.T) {
+	old, prev := dir, state
+	defer func() { dir, state = old, prev }()
+	dir = t.TempDir()
+	for range 2 {
+		r := httptest.NewRequest("POST", "/import?name=sun.svg", strings.NewReader(`<svg viewBox="0 0 16 9"><rect width="16" height="9" fill="red"/></svg>`))
+		r.URL.Path = "import"
+		r.Header.Set("X-WallLive", "1")
+		w := httptest.NewRecorder()
+		api(w, r)
+		if w.Code != 200 {
+			t.Fatal(w.Body.String())
+		}
+	}
+	if len(state.Pictures) != 1 {
+		t.Fatal(state)
+	}
+	if _, e := os.Stat(path(state.Pictures[0].ID + ".png")); e != nil {
+		t.Fatal(e)
+	}
+}

@@ -1,0 +1,6 @@
+/build/
+/dist/
+/walllive
+*.exe
+.idea/
+.vscode/

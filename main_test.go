@@ -7,6 +7,7 @@ import (
 	"image/gif"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -123,5 +124,37 @@ func TestPause(t *testing.T) {
 	}
 	if e := action("pause", "", Settings{}); e != nil || state.Paused {
 		t.Fatal("resume", e)
+	}
+}
+
+func TestClockValidation(t *testing.T) {
+	for _, s := range []string{"00:00", "05:09", "12:30", "23:59"} {
+		if err := validateClock(s, nil, -1); err != nil {
+			t.Errorf("%q: %v", s, err)
+		}
+	}
+	for _, s := range []string{"", "0:00", "9:41", "24:00", "23:60", "12:3", "12:00:00", "1a:00", " 02:10", "09:00\n", "１２:００", "-1:10", "00.30"} {
+		if validateClock(s, nil, -1) == nil {
+			t.Errorf("accepted %q", s)
+		}
+	}
+	slots := []Slot{{"12:00", "a"}}
+	if validateClock("12:00", slots, 1) == nil || validateClock("12:00", slots, 0) != nil {
+		t.Fatal("duplicate check")
+	}
+}
+
+func TestDownloadProgress(t *testing.T) {
+	for _, size := range []int64{6, -1} {
+		var got int64
+		r := &downloadReader{Reader: strings.NewReader("abcdef"), total: size, report: func(done, total int64) {
+			if done < got || done > 6 || total != size {
+				t.Fatal(done, total)
+			}
+			got = done
+		}}
+		if _, err := io.ReadAll(r); err != nil || got != 6 {
+			t.Fatal(err, got)
+		}
 	}
 }

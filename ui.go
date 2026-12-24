@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"fyne.io/fyne/v2/layout"
 	"log"
 	"os"
 	"slices"
@@ -33,16 +34,24 @@ type panel struct {
 	rows                   *fyne.Container
 	slots                  []Slot
 	importing              bool
+	picking                bool
+	preview                *canvas.Image
+	local                  *canvas.Text
+	info                   *widget.Label
+	indicator              *fyne.Container
+	bar                    *widget.ProgressBar
+	busy                   *widget.ProgressBarInfinite
 }
 
 func runDesktop(hidden bool) {
 	a := app.NewWithID("io.walllive.desktop")
+	a.Settings().SetTheme(paperTheme{theme.DefaultTheme()})
 	a.SetIcon(fyne.NewStaticResource("walllive.svg", icon))
 	w := a.NewWindow("WallLive")
 	p := &panel{win: w, data: snapshot()}
 	p.tray = p.menu(a)
 	w.SetContent(p.content(a))
-	w.Resize(fyne.NewSize(1040, 680))
+	w.Resize(fyne.NewSize(1080, 760))
 	w.CenterOnScreen()
 	if d, ok := a.(desktop.App); ok {
 		d.SetSystemTrayMenu(p.tray)
@@ -89,6 +98,10 @@ func (p *panel) watch() {
 			continue
 		}
 		next = now.Add(5 * time.Second)
+		fyne.Do(func() {
+			p.local.Text = time.Now().Format("15:04") + "   ·   Местное время"
+			p.local.Refresh()
+		})
 		mu.Lock()
 		last, cur, deadline := state.Message, state.Current, state.Next
 		tick(now)
@@ -151,26 +164,41 @@ func (p *panel) content(a fyne.App) fyne.CanvasObject {
 	p.prev = widget.NewButtonWithIcon("", theme.MediaSkipPreviousIcon(), p.quick("previous"))
 	p.next = widget.NewButtonWithIcon("", theme.MediaSkipNextIcon(), p.quick("next"))
 	p.pause = widget.NewButton("", p.quick("pause"))
-	toolbar := container.NewHBox(widget.NewButtonWithIcon("Файл", theme.MediaPhotoIcon(), p.chooseFile), widget.NewButtonWithIcon("Папка", theme.FolderOpenIcon(), p.chooseFolder), widget.NewButtonWithIcon("Ссылка", theme.DownloadIcon(), p.chooseLink))
-	top := container.NewVBox(container.NewBorder(nil, nil, p.count, toolbar), widget.NewSeparator())
-	logo := canvas.NewImageFromResource(a.Icon())
-	logo.FillMode = canvas.ImageFillContain
-	logo.SetMinSize(fyne.NewSize(98, 98))
-	p.empty = container.NewCenter(container.NewVBox(logo, heading("Добавьте первые обои"), widget.NewLabel("Перетащите файлы или папку в окно")))
-	p.grid = widget.NewGridWrap(func() int { return len(p.data.Pictures) }, newTile, p.tile)
-	gallery := container.NewBorder(top, nil, nil, nil, container.NewStack(p.grid, p.empty))
+	p.local = caption(time.Now().Format("15:04") + "   ·   Местное время")
+	mark := canvas.NewImageFromResource(a.Icon())
+	mark.SetMinSize(fyne.NewSize(34, 34))
+	mark.FillMode = canvas.ImageFillContain
+	toolbar := container.NewHBox(widget.NewButtonWithIcon("Файлы", theme.MediaPhotoIcon(), func() { p.pick(false) }), widget.NewButtonWithIcon("Папка", theme.FolderOpenIcon(), func() { p.pick(true) }), widget.NewButtonWithIcon("Ссылка", theme.DownloadIcon(), p.chooseLink))
+	header := container.NewBorder(nil, nil, container.NewHBox(mark, heading("WallLive"), layout.NewSpacer()), container.NewHBox(p.local, layout.NewSpacer(), widget.NewButton("Скрыть", p.win.Hide), widget.NewButton("Выйти", a.Quit)))
+	p.preview = canvas.NewImageFromResource(fyne.NewStaticResource("landscape.svg", []byte(landscape)))
+	p.preview.FillMode = canvas.ImageFillCover
+	p.preview.CornerRadius = 16
+	p.preview.SetMinSize(fyne.NewSize(350, 165))
 	controls := container.NewHBox(p.prev, p.pause, p.next)
-	header := container.NewBorder(nil, nil, heading("WallLive"), controls, p.current)
-	footer := container.NewBorder(nil, nil, nil, container.NewHBox(widget.NewButton("Скрыть", p.win.Hide), widget.NewButton("Выйти", a.Quit)), p.status)
-	right := p.settings()
+	player := container.NewBorder(nil, container.NewBorder(nil, nil, nil, controls, p.current), nil, nil, p.preview)
+	right := sheet(p.settings())
+	feature := container.NewBorder(nil, nil, nil, right, player)
+	p.empty = container.NewCenter(container.NewVBox(heading("Добавьте первые обои"), widget.NewLabel("Перетащите изображения или папку в окно")))
+	p.grid = widget.NewGridWrap(func() int { return len(p.data.Pictures) }, newTile, p.tile)
+	p.bar = widget.NewProgressBar()
+	p.busy = widget.NewProgressBarInfinite()
+	p.info = clipped("")
+	p.indicator = container.NewGridWithColumns(2, p.info, container.NewStack(p.bar, p.busy))
+	p.indicator.Hide()
+	p.busy.Hide()
+	strip := container.NewVBox(container.NewBorder(nil, nil, p.count, toolbar), p.indicator)
+	gallery := container.NewBorder(strip, nil, nil, nil, container.NewStack(p.grid, p.empty))
+	split := container.NewVSplit(feature, gallery)
+	split.Offset = .57
 	p.update(p.data)
-	return container.NewPadded(container.NewBorder(container.NewVBox(header, widget.NewSeparator()), container.NewVBox(widget.NewSeparator(), footer), nil, container.NewHBox(widget.NewSeparator(), container.NewPadded(right)), container.NewPadded(gallery)))
+	return inset(14, container.NewBorder(header, p.status, nil, nil, split))
 }
 
 func newTile() fyne.CanvasObject {
 	img := canvas.NewImageFromImage(nil)
-	img.FillMode = canvas.ImageFillContain
-	img.SetMinSize(fyne.NewSize(194, 118))
+	img.FillMode = canvas.ImageFillCover
+	img.CornerRadius = 12
+	img.SetMinSize(fyne.NewSize(184, 96))
 	return container.NewPadded(container.NewVBox(img, clipped(""), container.NewBorder(nil, nil, nil, widget.NewButtonWithIcon("", theme.DeleteIcon(), nil), widget.NewButton("Установить", nil))))
 }
 func (p *panel) tile(i int, obj fyne.CanvasObject) {
@@ -222,9 +250,11 @@ func (p *panel) update(s State) {
 		p.next.Enable()
 	}
 	p.grid.Refresh()
-	current := "Обои не выбраны"
+	current := "Выберите обои из коллекции"
+	file := ""
 	if i := s.index(s.Current); i >= 0 {
 		current = s.Pictures[i].Name
+		file = path(s.Current + ".png")
 	}
 	if s.Paused {
 		current += "   ·   Пауза"
@@ -232,6 +262,15 @@ func (p *panel) update(s State) {
 		current += "   ·   Смена " + time.Unix(s.Next, 0).Format("02.01 в 15:04")
 	} else if s.Mode == "clock" {
 		current += "   ·   По расписанию"
+	}
+	if p.preview.File != file {
+		p.preview.File = file
+		p.preview.Image = nil
+		p.preview.Resource = nil
+		if file == "" {
+			p.preview.Resource = fyne.NewStaticResource("landscape.svg", []byte(landscape))
+		}
+		p.preview.Refresh()
 	}
 	p.current.SetText(current)
 	p.status.SetText(s.Message)
@@ -273,10 +312,15 @@ func (p *panel) settings() fyne.CanvasObject {
 	p.rows = container.NewVBox()
 	p.auto = widget.NewCheck("Запускать при входе в систему", nil)
 	p.auto.SetChecked(p.data.Auto)
+	manual := widget.NewLabel("Выберите обои в коллекции или переключайте их из системного трея.")
+	manual.Wrapping = fyne.TextWrapWord
 	p.mode = widget.NewSelect([]string{"Вручную", "По таймеру", "По расписанию"}, func(s string) {
 		interval.Hide()
+		manual.Hide()
 		p.rows.Hide()
 		switch s {
+		case "Вручную":
+			manual.Show()
 		case "По таймеру":
 			interval.Show()
 		case "По расписанию":
@@ -292,14 +336,18 @@ func (p *panel) settings() fyne.CanvasObject {
 		p.command("settings", "", Settings{Mode: modes[p.mode.SelectedIndex()], Minutes: minutes, Auto: p.auto.Checked, Slots: slices.Clone(p.slots)})
 	})
 	save.Importance = widget.HighImportance
-	scroll := container.NewVScroll(container.NewVBox(interval, p.rows))
-	scroll.SetMinSize(fyne.NewSize(318, 140))
-	return container.NewBorder(container.NewVBox(heading("Смена обоев"), p.mode), container.NewVBox(widget.NewSeparator(), p.auto, save), nil, nil, scroll)
+	scroll := container.NewVScroll(container.NewVBox(manual, interval, p.rows))
+	scroll.SetMinSize(fyne.NewSize(350, 96))
+	return container.NewBorder(container.NewVBox(heading("Режим смены"), p.mode), container.NewVBox(widget.NewSeparator(), p.auto, save), nil, nil, scroll)
 }
 
 func (p *panel) drawSlots() {
 	p.rows.RemoveAll()
-	p.rows.Add(widget.NewLabel(fmt.Sprintf("Ежедневно · %d из 10", len(p.slots))))
+	add := widget.NewButtonWithIcon("Время", theme.ContentAddIcon(), func() { p.editSlot(len(p.slots)) })
+	if len(p.slots) >= 10 || len(p.data.Pictures) == 0 {
+		add.Disable()
+	}
+	p.rows.Add(container.NewBorder(nil, nil, nil, add, widget.NewLabel(fmt.Sprintf("Ежедневно · %d из 10", len(p.slots)))))
 	for i, v := range p.slots {
 		name := "Выберите обои"
 		if j := p.data.index(v.ID); j >= 0 {
@@ -309,11 +357,6 @@ func (p *panel) drawSlots() {
 		del := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() { p.slots = slices.Delete(p.slots, i, i+1); p.drawSlots() })
 		p.rows.Add(container.NewBorder(nil, nil, edit, del, clipped(name)))
 	}
-	add := widget.NewButtonWithIcon("Добавить время", theme.ContentAddIcon(), func() { p.editSlot(len(p.slots)) })
-	if len(p.slots) >= 10 || len(p.data.Pictures) == 0 {
-		add.Disable()
-	}
-	p.rows.Add(add)
 }
 func (p *panel) editSlot(i int) {
 	pics := p.data.Pictures
@@ -335,20 +378,10 @@ func (p *panel) editSlot(i int) {
 	} else if i < 4 {
 		clock.SetText([]string{"05:00", "12:00", "17:00", "00:00"}[i])
 	}
-	clock.Validator = func(s string) error {
-		t, e := time.Parse("15:04", s)
-		if e != nil || t.Format("15:04") != s {
-			return fmt.Errorf("Введите время в формате ЧЧ:ММ")
-		}
-		for j, v := range p.slots {
-			if j != i && v.Time == s {
-				return fmt.Errorf("Это время уже занято")
-			}
-		}
-		return nil
-	}
+	clock.Validator = func(value string) error { return validateClock(value, p.slots, i) }
+	clock.Validate()
 	d := dialog.NewForm("Ежедневная смена", "Готово", "Отмена", []*widget.FormItem{widget.NewFormItem("Время", clock), widget.NewFormItem("Обои", choice)}, func(ok bool) {
-		if !ok || choice.SelectedIndex() < 0 {
+		if !ok || clock.Validate() != nil || choice.SelectedIndex() < 0 {
 			return
 		}
 		v := Slot{clock.Text, pics[choice.SelectedIndex()].ID}
@@ -357,6 +390,7 @@ func (p *panel) editSlot(i int) {
 		} else {
 			p.slots = append(p.slots, v)
 		}
+		slices.SortFunc(p.slots, func(a, b Slot) int { return strings.Compare(a.Time, b.Time) })
 		p.drawSlots()
 	}, p.win)
 	d.Resize(fyne.NewSize(465, 230))

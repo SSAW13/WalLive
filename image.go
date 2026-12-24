@@ -56,6 +56,23 @@ func decode(data []byte) (img image.Image, err error) {
 }
 
 func readPicture(src io.Reader, name string, link string) (Picture, error) {
+	return readWithProgress(src, name, link, nil)
+}
+
+type downloadReader struct {
+	io.Reader
+	done, total int64
+	report      func(int64, int64)
+}
+
+func (r *downloadReader) Read(b []byte) (int, error) {
+	n, e := r.Reader.Read(b)
+	r.done += int64(n)
+	r.report(r.done, r.total)
+	return n, e
+}
+
+func readWithProgress(src io.Reader, name, link string, report func(int64, int64)) (Picture, error) {
 	p := Picture{Name: filepath.Base(name)}
 	if link != "" {
 		u, e := url.Parse(link)
@@ -71,6 +88,9 @@ func readPicture(src io.Reader, name string, link string) (Picture, error) {
 			return p, errors.New(res.Status)
 		}
 		src = res.Body
+		if report != nil {
+			src = &downloadReader{res.Body, 0, res.ContentLength, report}
+		}
 		p.Name = filepath.Base(u.Path)
 		if p.Name == "." || p.Name == "/" {
 			p.Name = u.Host
@@ -82,6 +102,9 @@ func readPicture(src io.Reader, name string, link string) (Picture, error) {
 	}
 	if len(data) > 32<<20 {
 		return p, errors.New("Максимум 32 МиБ")
+	}
+	if report != nil {
+		report(-1, 0)
 	}
 	img, e := decode(data)
 	if e != nil {

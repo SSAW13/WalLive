@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sync"
 	"time"
@@ -52,17 +53,31 @@ func (s State) index(id string) int {
 	return slices.IndexFunc(s.Pictures, func(p Picture) bool { return p.ID == id })
 }
 
+var clockPattern = regexp.MustCompile(`^([01][0-9]|2[0-3]):[0-5][0-9]$`)
+
+func validateClock(value string, slots []Slot, except int) error {
+	if !clockPattern.MatchString(value) {
+		return errors.New("Введите ЧЧ:ММ от 00:00 до 23:59")
+	}
+	for i, v := range slots {
+		if i != except && v.Time == value {
+			return errors.New("Это время уже занято")
+		}
+	}
+	return nil
+}
+
 func (s State) validate(c Settings) error {
 	if !slices.Contains([]string{"off", "timer", "clock"}, c.Mode) || c.Minutes < 1 || c.Minutes > 10080 || len(c.Slots) > 10 {
 		return errors.New("Проверьте интервал и число смен")
 	}
-	seen := map[string]bool{}
-	for _, v := range c.Slots {
-		t, e := time.Parse("15:04", v.Time)
-		if e != nil || t.Format("15:04") != v.Time || seen[v.Time] || s.index(v.ID) < 0 {
-			return errors.New("Выберите обои и укажите уникальное время для каждой смены")
+	for i, v := range c.Slots {
+		if err := validateClock(v.Time, c.Slots, i); err != nil {
+			return err
 		}
-		seen[v.Time] = true
+		if s.index(v.ID) < 0 {
+			return errors.New("Выберите обои для каждой смены")
+		}
 	}
 	if c.Mode != "off" && len(s.Pictures) == 0 || c.Mode == "clock" && len(c.Slots) == 0 {
 		return errors.New("Добавьте обои и настройте выбранный режим")
@@ -82,6 +97,9 @@ func (s State) due(now time.Time) (string, string) {
 	}
 	best, id := "", ""
 	for _, v := range s.Slots {
+		if !clockPattern.MatchString(v.Time) || s.index(v.ID) < 0 {
+			continue
+		}
 		day := now
 		if v.Time > now.Format("15:04") {
 			day = day.AddDate(0, 0, -1)
@@ -131,6 +149,15 @@ func tick(now time.Time) {
 	}
 }
 
+// Reapply the active slot even if an earlier session already recorded it.
+func syncSchedule(now time.Time) {
+	if state.Mode == "clock" {
+		state.Last = ""
+		retry = time.Time{}
+	}
+	tick(now)
+}
+
 func action(command, id string, c Settings) error {
 	switch command {
 	case "settings":
@@ -152,7 +179,7 @@ func action(command, id string, c Settings) error {
 		}
 		state.Settings = c
 		state.Message = "Настройки сохранены"
-		tick(time.Now())
+		syncSchedule(time.Now())
 	case "apply":
 		if e := apply(id, time.Now()); e != nil {
 			return e
@@ -194,7 +221,7 @@ func action(command, id string, c Settings) error {
 		if !state.Paused {
 			state.Message = "Смена возобновлена"
 			retry = time.Time{}
-			tick(time.Now())
+			syncSchedule(time.Now())
 		}
 	default:
 		return errors.New("Неизвестная команда")
@@ -256,5 +283,6 @@ func main() {
 	} else if !os.IsNotExist(err) {
 		log.Fatal(err)
 	}
+	syncSchedule(time.Now())
 	runDesktop(hidden)
 }

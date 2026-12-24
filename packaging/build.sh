@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export VERSION=${VERSION:-0.4.0}
+export VERSION=${VERSION:-$(<VERSION)}
+if [[ ! $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "Expected VERSION in X.Y.Z format" >&2
+  exit 1
+fi
 mkdir -p build dist
 export CGO_ENABLED=1 GOARCH=amd64
 GOOS=linux go build -tags x11 -trimpath -ldflags="-s -w" -o build/walllive .

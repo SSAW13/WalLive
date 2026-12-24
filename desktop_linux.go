@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
+	"golang.org/x/sys/unix"
 	"net/url"
 	"os"
 	"os/exec"
@@ -12,14 +12,6 @@ import (
 	"strings"
 	"time"
 )
-
-func openURL(url string) {
-	go func() {
-		if e := exec.Command("xdg-open", url).Run(); e != nil {
-			log.Print(e)
-		}
-	}()
-}
 
 func autostart(on bool) error {
 	folder := filepath.Join(filepath.Dir(dir), "autostart")
@@ -92,3 +84,5 @@ func wallpaper(file string) error {
 	}
 	return fmt.Errorf("Не удалось определить рабочий стол (%s). Нужен GNOME, Cinnamon, Plasma или Xfce", d)
 }
+
+func lockInstance(f *os.File) error { return unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB) }

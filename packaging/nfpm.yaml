@@ -6,8 +6,11 @@ maintainer: WallLive contributors
 description: Desktop wallpaper scheduler for GNOME, Cinnamon, Plasma and Xfce
 section: utils
 priority: optional
-depends:
-  - xdg-utils
+overrides:
+  deb:
+    depends: [libgl1, libx11-6, libxrandr2, libxxf86vm1, libxi6, libxcursor1, libxinerama1]
+  rpm:
+    depends: [libGL.so.1()(64bit), libX11.so.6()(64bit), libXrandr.so.2()(64bit), libXxf86vm.so.1()(64bit), libXi.so.6()(64bit), libXcursor.so.1()(64bit), libXinerama.so.1()(64bit)]
 contents:
   - src: build/walllive
     dst: /usr/bin/walllive

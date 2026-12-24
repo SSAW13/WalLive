@@ -55,16 +55,10 @@ func decode(data []byte) (img image.Image, err error) {
 	return out, nil
 }
 
-func readPicture(r *http.Request) (Picture, error) {
-	var p Picture
-	src := io.Reader(r.Body)
-	p.Name = filepath.Base(r.URL.Query().Get("name"))
-	if r.URL.Query().Has("url") {
-		b, e := io.ReadAll(io.LimitReader(r.Body, 8192))
-		if e != nil {
-			return p, e
-		}
-		u, e := url.Parse(string(b))
+func readPicture(src io.Reader, name string, link string) (Picture, error) {
+	p := Picture{Name: filepath.Base(name)}
+	if link != "" {
+		u, e := url.Parse(link)
 		if e != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 			return p, errors.New("Нужна прямая HTTP(S)-ссылка")
 		}

@@ -10,11 +10,6 @@ import (
 	"unsafe"
 )
 
-func openURL(url string) {
-	u, _ := windows.UTF16PtrFromString(url)
-	windows.ShellExecute(0, nil, u, nil, nil, 1)
-}
-
 func autostart(on bool) error {
 	k, _, e := registry.CreateKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.SET_VALUE)
 	if e != nil {
@@ -72,4 +67,8 @@ func wallpaper(file string) error {
 		return err
 	}
 	return nil
+}
+
+func lockInstance(f *os.File) error {
+	return windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &windows.Overlapped{})
 }

@@ -18,10 +18,10 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - run: go vet ./...
-      - run: go test ./...
+      - run: go vet -tags ci ./...
+      - run: go test -tags ci ./...
       - if: runner.os == 'Linux'
-        run: go test -race ./...
+        run: go test -tags ci -race ./...
   package:
     needs: test
     runs-on: ubuntu-latest
@@ -33,7 +33,7 @@ jobs:
       - name: Install packaging tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y nsis
+          sudo apt-get install -y nsis gcc-mingw-w64-x86-64 libgl1-mesa-dev xorg-dev
           curl -fsSLo nfpm.tar.gz https://github.com/goreleaser/nfpm/releases/download/v2.41.3/nfpm_2.41.3_Linux_x86_64.tar.gz
           echo '22aa6d3bc2ec239d62d3d190bcb036a47f2b24e0c3c6edfccebb6a55fbb2078e  nfpm.tar.gz' | sha256sum -c
           tar -xzf nfpm.tar.gz nfpm

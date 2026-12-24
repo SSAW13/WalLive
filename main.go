@@ -1,25 +1,19 @@
 package main
 
 import (
-	"context"
-	"crypto/rand"
 	_ "embed"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
-	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 )
 
-//go:embed index.html
-var page []byte
+//go:embed packaging/walllive.svg
+var icon []byte
 
 type Picture struct{ ID, Name string }
 type Slot struct{ Time, ID string }
@@ -34,12 +28,12 @@ type State struct {
 	Pictures               []Picture
 	Current, Last, Message string
 	Next                   int64
+	Paused                 bool
 }
 
 var state = State{Settings: Settings{Mode: "off", Minutes: 30}}
 var dir string
 var mu sync.Mutex
-var quit = make(chan struct{}, 1)
 
 func path(name string) string { return filepath.Join(dir, name) }
 
@@ -77,7 +71,7 @@ func (s State) validate(c Settings) error {
 }
 
 func (s State) due(now time.Time) (string, string) {
-	if len(s.Pictures) == 0 {
+	if s.Paused || len(s.Pictures) == 0 {
 		return "", ""
 	}
 	if s.Mode == "timer" && now.Unix() >= s.Next {
@@ -137,14 +131,9 @@ func tick(now time.Time) {
 	}
 }
 
-func action(r *http.Request) error {
-	id := r.URL.Query().Get("id")
-	switch r.URL.Path {
+func action(command, id string, c Settings) error {
+	switch command {
 	case "settings":
-		var c Settings
-		if e := json.NewDecoder(r.Body).Decode(&c); e != nil {
-			return e
-		}
 		if e := state.validate(c); e != nil {
 			return e
 		}
@@ -157,6 +146,9 @@ func action(r *http.Request) error {
 			state.Next = 0
 			state.Last = ""
 			retry = time.Time{}
+		}
+		if c.Mode != state.Mode {
+			state.Paused = false
 		}
 		state.Settings = c
 		state.Message = "Настройки сохранены"
@@ -181,84 +173,53 @@ func action(r *http.Request) error {
 		}
 		if len(state.Pictures) == 0 {
 			state.Mode = "off"
+			state.Paused = false
 		}
 		state.Message = "Удалено из коллекции"
 		if e := save(); e != nil {
 			return e
 		}
 		return os.Remove(path(id + ".png"))
-	case "quit":
-		select {
-		case quit <- struct{}{}:
-		default:
+	case "next", "previous":
+		target := state.adjacent(command == "previous")
+		if err := apply(target, time.Now()); err != nil {
+			return err
 		}
-		return nil
+	case "pause":
+		if state.Mode == "off" {
+			return errors.New("Сначала включите таймер или расписание")
+		}
+		state.Paused = !state.Paused
+		state.Message = "Смена приостановлена"
+		if !state.Paused {
+			state.Message = "Смена возобновлена"
+			retry = time.Time{}
+			tick(time.Now())
+		}
 	default:
 		return errors.New("Неизвестная команда")
 	}
 	return save()
 }
 
-var imports = make(chan struct{}, 1)
+func (s State) adjacent(back bool) string {
+	n := len(s.Pictures)
+	if n == 0 {
+		return ""
+	}
+	i := s.index(s.Current)
+	if back {
+		return s.Pictures[(max(0, i)+n-1)%n].ID
+	}
+	return s.Pictures[(i+1)%n].ID
+}
 
-func api(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if r.URL.Path == "" {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Write(page)
-		return
+func addPicture(p Picture) error {
+	if state.index(p.ID) >= 0 {
+		return nil
 	}
-	if r.Method == "GET" && r.URL.Path == "image" {
-		id := r.URL.Query().Get("id")
-		mu.Lock()
-		ok := state.index(id) >= 0
-		mu.Unlock()
-		if !ok {
-			http.NotFound(w, r)
-			return
-		}
-		http.ServeFile(w, r, path(id+".png"))
-		return
-	}
-	if r.Method != "POST" || r.Header.Get("X-WallLive") != "1" {
-		http.Error(w, "Forbidden", 403)
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, 32<<20)
-	if r.URL.Path == "import" {
-		select {
-		case imports <- struct{}{}:
-			defer func() { <-imports }()
-		default:
-			http.Error(w, "Импорт уже идёт", 409)
-			return
-		}
-		p, e := readPicture(r)
-		if e != nil {
-			http.Error(w, e.Error(), 400)
-			return
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		if state.index(p.ID) < 0 {
-			state.Pictures = append(state.Pictures, p)
-			if e = save(); e != nil {
-				http.Error(w, e.Error(), 500)
-			}
-		}
-		return
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if r.URL.Path != "state" {
-		if e := action(r); e != nil {
-			http.Error(w, e.Error(), 400)
-			return
-		}
-	}
-	json.NewEncoder(w).Encode(state)
+	state.Pictures = append(state.Pictures, p)
+	return save()
 }
 
 func main() {
@@ -274,12 +235,16 @@ func main() {
 		log.SetOutput(f)
 	}
 	hidden := slices.Contains(os.Args, "--background")
-	const addr = "127.0.0.1:39147"
-	listener, e := net.Listen("tcp4", addr)
+	lock, e := os.OpenFile(path("instance.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if e != nil {
-		b, err := os.ReadFile(path("session"))
-		if err == nil && !hidden && strings.HasPrefix(string(b), "http://"+addr+"/") {
-			openURL(string(b))
+		log.Fatal(e)
+	}
+	defer lock.Close()
+	if e = lockInstance(lock); e != nil {
+		if !hidden {
+			if err := os.WriteFile(path("show"), nil, 0600); err != nil {
+				log.Print(err)
+			}
 		}
 		log.Print(e)
 		return
@@ -291,40 +256,5 @@ func main() {
 	} else if !os.IsNotExist(err) {
 		log.Fatal(err)
 	}
-	prefix := "/" + rand.Text() + "/"
-	url := "http://" + addr + prefix
-	if e = os.WriteFile(path("session"), []byte(url), 0600); e != nil {
-		log.Fatal(e)
-	}
-	defer os.Remove(path("session"))
-	mux := http.NewServeMux()
-	mux.Handle(prefix, http.StripPrefix(prefix, http.HandlerFunc(api)))
-	server := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Host != addr {
-			http.Error(w, "Forbidden", 403)
-			return
-		}
-		mux.ServeHTTP(w, r)
-	}), ReadTimeout: time.Minute, ReadHeaderTimeout: 5 * time.Second}
-	go func() {
-		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
-			log.Fatal(err)
-		}
-	}()
-	if !hidden {
-		fmt.Println(url)
-		openURL(url)
-	}
-	timer := time.NewTicker(5 * time.Second)
-	for {
-		mu.Lock()
-		tick(time.Now())
-		mu.Unlock()
-		select {
-		case <-timer.C:
-		case <-quit:
-			server.Shutdown(context.Background())
-			return
-		}
-	}
+	runDesktop(hidden)
 }

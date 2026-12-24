@@ -7,7 +7,6 @@ import (
 	"image/gif"
 	"image/jpeg"
 	"image/png"
-	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -80,13 +79,12 @@ func TestImport(t *testing.T) {
 	defer func() { dir, state = old, prev }()
 	dir = t.TempDir()
 	for range 2 {
-		r := httptest.NewRequest("POST", "/import?name=sun.svg", strings.NewReader(`<svg viewBox="0 0 16 9"><rect width="16" height="9" fill="red"/></svg>`))
-		r.URL.Path = "import"
-		r.Header.Set("X-WallLive", "1")
-		w := httptest.NewRecorder()
-		api(w, r)
-		if w.Code != 200 {
-			t.Fatal(w.Body.String())
+		p, e := readPicture(strings.NewReader(`<svg viewBox="0 0 16 9"><rect width="16" height="9" fill="red"/></svg>`), "sun.svg", "")
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = addPicture(p); e != nil {
+			t.Fatal(e)
 		}
 	}
 	if len(state.Pictures) != 1 {
@@ -94,5 +92,36 @@ func TestImport(t *testing.T) {
 	}
 	if _, e := os.Stat(path(state.Pictures[0].ID + ".png")); e != nil {
 		t.Fatal(e)
+	}
+}
+
+func TestTrayNavigation(t *testing.T) {
+	s := State{Pictures: []Picture{{ID: "a"}, {ID: "b"}, {ID: "c"}}}
+	if s.adjacent(true) != "c" || s.adjacent(false) != "a" {
+		t.Fatal("no current picture")
+	}
+	s.Current = "a"
+	if s.adjacent(true) != "c" || s.adjacent(false) != "b" {
+		t.Fatal("wrap")
+	}
+	s.Current = "c"
+	if s.adjacent(false) != "a" {
+		t.Fatal("end")
+	}
+}
+
+func TestPause(t *testing.T) {
+	old, prev := dir, state
+	defer func() { dir, state = old, prev }()
+	dir = t.TempDir()
+	state = State{Settings: Settings{Mode: "timer", Minutes: 15}, Pictures: []Picture{{ID: "a"}}, Next: time.Now().Add(time.Hour).Unix()}
+	if e := action("pause", "", Settings{}); e != nil {
+		t.Fatal(e)
+	}
+	if id, _ := state.due(time.Now().Add(2 * time.Hour)); id != "" || !state.Paused {
+		t.Fatal("paused timer fired")
+	}
+	if e := action("pause", "", Settings{}); e != nil || state.Paused {
+		t.Fatal("resume", e)
 	}
 }

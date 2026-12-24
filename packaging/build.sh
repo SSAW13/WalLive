@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export VERSION=${VERSION:-0.1.0}
+export VERSION=${VERSION:-0.2.0}
 mkdir -p build dist
-export CGO_ENABLED=0 GOARCH=amd64
-GOOS=linux go build -trimpath -ldflags="-s -w" -o build/walllive .
-GOOS=windows go build -trimpath -ldflags="-s -w -H=windowsgui" -o build/WallLive.exe .
+export CGO_ENABLED=1 GOARCH=amd64
+GOOS=linux go build -tags x11 -trimpath -ldflags="-s -w" -o build/walllive .
+(unset C_INCLUDE_PATH LIBRARY_PATH PKG_CONFIG_PATH; GOOS=windows CC=${WINDOWS_CC:-x86_64-w64-mingw32-gcc} go build -trimpath -ldflags="-s -w -H=windowsgui -extldflags=-static" -o build/WallLive.exe .)
 for type in deb rpm; do
   nfpm package -f packaging/nfpm.yaml -p "$type" -t "dist/walllive-$VERSION-amd64.$type"
 done

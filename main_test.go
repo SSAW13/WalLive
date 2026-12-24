@@ -2,13 +2,16 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"image"
 	"image/gif"
 	"image/jpeg"
 	"image/png"
 	"io"
+	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -91,8 +94,8 @@ func TestImport(t *testing.T) {
 	if len(state.Pictures) != 1 {
 		t.Fatal(state)
 	}
-	if _, e := os.Stat(path(state.Pictures[0].ID + ".png")); e != nil {
-		t.Fatal(e)
+	if _, e := os.Stat(path(state.Pictures[0].ID + ".png")); !os.IsNotExist(e) {
+		t.Fatal("unexpected local copy")
 	}
 }
 
@@ -156,5 +159,130 @@ func TestDownloadProgress(t *testing.T) {
 		if _, err := io.ReadAll(r); err != nil || got != 6 {
 			t.Fatal(err, got)
 		}
+	}
+}
+
+func TestAlbumOrderAndModes(t *testing.T) {
+	old, prev := dir, state
+	defer func() { dir, state = old, prev }()
+	dir = t.TempDir()
+	state = State{Settings: Settings{Mode: "timer", Minutes: 5, Collection: "Work"}, Pictures: []Picture{{ID: "a"}, {ID: "b"}, {ID: "c"}}, Paused: true}
+	state.initAlbums()
+	state.put("Evening", Album{Pictures: []Picture{{ID: "z"}}})
+	if e := state.album("Work").move("a", "c"); e != nil || state.Pictures[2].ID != "a" {
+		t.Fatal(e)
+	}
+	if e := state.album("Work").move("c", "b"); e != nil || state.Pictures[0].ID != "c" {
+		t.Fatal(e)
+	}
+	state.Current = "c"
+	if state.adjacent(false) != "b" {
+		t.Fatal("timer order")
+	}
+	// Exercise persisted choices without touching the actual desktop.
+	state.activate("Evening")
+	state.Mode = "clock"
+	state.Slots = []Slot{{"10:00", "z"}}
+	state.ByMode["clock"] = "Evening"
+	state.activate("Work")
+	state.Mode = "timer"
+	if e := save(); e != nil {
+		t.Fatal(e)
+	}
+	b, e := os.ReadFile(path("state.json"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	var restored State
+	if e = json.Unmarshal(b, &restored); e != nil {
+		t.Fatal(e)
+	}
+	if restored.ByMode["timer"] != "Work" || restored.ByMode["clock"] != "Evening" || restored.Pictures[0].ID != "c" {
+		t.Fatal(restored)
+	}
+	restored.activate("Evening")
+	if restored.Slots[0].ID != "z" || restored.Pictures[0].ID != "z" {
+		t.Fatal(restored)
+	}
+}
+
+func TestBoundedThumbnails(t *testing.T) {
+	cache := thumbnailCache{items: map[string]image.Image{}}
+	frame := image.NewRGBA(image.Rect(0, 0, 3840, 2160))
+	thumb := reduced(frame, thumbEdge)
+	if thumb.Bounds().Dx() != 320 || thumb.Bounds().Dy() != 180 {
+		t.Fatal(thumb.Bounds())
+	}
+	for i := range 200 {
+		cache.put(fmt.Sprint(i), thumb)
+	}
+	if len(cache.items) != 48 || cache.get("0") != nil || cache.get("199") == nil {
+		t.Fatal("unbounded cache")
+	}
+}
+
+func TestReferenceOnly(t *testing.T) {
+	old := dir
+	dir = t.TempDir()
+	defer func() { dir = old }()
+	src := filepath.Join(t.TempDir(), "photo.png")
+	var b bytes.Buffer
+	if err := png.Encode(&b, image.NewRGBA(image.Rect(0, 0, 500, 250))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(src, b.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pic, err := readPicture(f, src, "")
+	f.Close()
+	if err != nil || pic.Source != src {
+		t.Fatal(pic, err)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatal(files, err)
+	}
+	if err = os.Remove(src); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pic.load(nil, 0, nil); err == nil {
+		t.Fatal("missing original was silently replaced")
+	}
+}
+
+type imageTransport func(*http.Request) (*http.Response, error)
+
+func (f imageTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestRemoteReference(t *testing.T) {
+	old, transport := dir, http.DefaultTransport
+	dir = t.TempDir()
+	defer func() { dir = old; http.DefaultTransport = transport }()
+	const link = "https://example.test/background.jpg?size=large"
+	calls := 0
+	http.DefaultTransport = imageTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.URL.String() != link {
+			t.Fatal(r.URL)
+		}
+		var b bytes.Buffer
+		if e := jpeg.Encode(&b, image.NewRGBA(image.Rect(0, 0, 500, 250)), nil); e != nil {
+			t.Fatal(e)
+		}
+		return &http.Response{StatusCode: 200, ContentLength: int64(b.Len()), Body: io.NopCloser(&b)}, nil
+	})
+	pic, e := readPicture(nil, "", link)
+	if e != nil || pic.Source != link || !pic.remote() {
+		t.Fatal(pic, e)
+	}
+	img, e := pic.load(nil, 0, nil)
+	if e != nil || img.Bounds().Dx() != 500 || calls != 2 {
+		t.Fatal(calls, e)
+	}
+	if entries, e := os.ReadDir(dir); e != nil || len(entries) != 0 {
+		t.Fatal(entries, e)
 	}
 }

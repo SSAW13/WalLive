@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"golang.org/x/sys/unix"
+	"image/png"
 	"net/url"
 	"os"
 	"os/exec"
@@ -86,3 +87,59 @@ func wallpaper(file string) error {
 }
 
 func lockInstance(f *os.File) error { return unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB) }
+
+// Desktop environments require a file URI. Use the original when possible.
+// Alternate names so the shell notices a change even for two remote images.
+func installPicture(pic Picture) error {
+	if !pic.remote() {
+		file := pic.file()
+		if pic.Source == "" {
+			return wallpaper(file)
+		}
+		switch strings.ToLower(filepath.Ext(file)) {
+		case ".jpg", ".jpeg", ".png":
+			if _, err := os.Stat(file); err != nil {
+				return err
+			}
+			if e := wallpaper(file); e != nil {
+				return e
+			}
+			for _, name := range []string{"current-a.png", "current-b.png"} {
+				if file != path(name) {
+					os.Remove(path(name))
+				}
+			}
+			return nil
+		}
+	}
+	img, err := pic.load(nil, 0, nil)
+	if err != nil {
+		return err
+	}
+	target, old := path("current-a.png"), path("current-b.png")
+	if _, e := os.Stat(target); e == nil {
+		target, old = old, target
+	}
+	f, err := os.CreateTemp(dir, "render-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	err = png.Encode(f, img)
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err = os.Rename(f.Name(), target); err != nil {
+		return err
+	}
+	if err = wallpaper(target); err != nil {
+		os.Remove(target)
+		return err
+	}
+	os.Remove(old)
+	return nil
+}

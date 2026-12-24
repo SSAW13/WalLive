@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"sync"
 	"time"
@@ -16,15 +17,22 @@ import (
 //go:embed packaging/walllive.svg
 var icon []byte
 
-type Picture struct{ ID, Name string }
+type Picture struct {
+	ID, Name string
+	Source   string `json:",omitempty"`
+}
 type Slot struct{ Time, ID string }
 type Settings struct {
-	Mode    string
-	Minutes int
-	Slots   []Slot
-	Auto    bool
+	Collection string
+	Mode       string
+	Minutes    int
+	Slots      []Slot
+	Auto       bool
 }
 type State struct {
+	Others map[string]Album
+	ByMode map[string]string
+	Theme  string
 	Settings
 	Pictures               []Picture
 	Current, Last, Message string
@@ -120,11 +128,14 @@ func apply(id string, now time.Time) error {
 	if i < 0 {
 		return errors.New("Обои не найдены")
 	}
-	if e := wallpaper(path(id + ".png")); e != nil {
+	return applyPicture(state.Pictures[i], now)
+}
+func applyPicture(pic Picture, now time.Time) error {
+	if e := installPicture(pic); e != nil {
 		return e
 	}
-	state.Current = id
-	state.Message = "Установлено • " + state.Pictures[i].Name
+	state.Current = pic.ID
+	state.Message = "Установлено • " + pic.Name
 	if state.Mode == "timer" {
 		state.Next = now.Unix() + int64(state.Minutes)*60
 	}
@@ -161,7 +172,16 @@ func syncSchedule(now time.Time) {
 func action(command, id string, c Settings) error {
 	switch command {
 	case "settings":
-		if e := state.validate(c); e != nil {
+		state.initAlbums()
+		if c.Collection == "" {
+			c.Collection = state.Collection
+		}
+		if !slices.Contains(state.names(), c.Collection) {
+			return errors.New("Выберите коллекцию")
+		}
+		selected := state
+		selected.Pictures = state.album(c.Collection).Pictures
+		if e := selected.validate(c); e != nil {
 			return e
 		}
 		if c.Auto != state.Auto {
@@ -169,7 +189,7 @@ func action(command, id string, c Settings) error {
 				return e
 			}
 		}
-		if c.Mode != state.Mode || c.Minutes != state.Minutes || !slices.Equal(c.Slots, state.Slots) {
+		if c.Collection != state.Collection || c.Mode != state.Mode || c.Minutes != state.Minutes || !slices.Equal(c.Slots, state.Slots) {
 			state.Next = 0
 			state.Last = ""
 			retry = time.Time{}
@@ -177,6 +197,8 @@ func action(command, id string, c Settings) error {
 		if c.Mode != state.Mode {
 			state.Paused = false
 		}
+		state.activate(c.Collection)
+		state.ByMode[c.Mode] = c.Collection
 		state.Settings = c
 		state.Message = "Настройки сохранены"
 		syncSchedule(time.Now())
@@ -184,29 +206,6 @@ func action(command, id string, c Settings) error {
 		if e := apply(id, time.Now()); e != nil {
 			return e
 		}
-	case "remove":
-		i := state.index(id)
-		if i < 0 {
-			return errors.New("Обои не найдены")
-		}
-		for _, v := range state.Slots {
-			if v.ID == id {
-				return errors.New("Сначала уберите обои из расписания и сохраните настройки")
-			}
-		}
-		state.Pictures = slices.Delete(state.Pictures, i, i+1)
-		if state.Current == id {
-			state.Current = ""
-		}
-		if len(state.Pictures) == 0 {
-			state.Mode = "off"
-			state.Paused = false
-		}
-		state.Message = "Удалено из коллекции"
-		if e := save(); e != nil {
-			return e
-		}
-		return os.Remove(path(id + ".png"))
 	case "next", "previous":
 		target := state.adjacent(command == "previous")
 		if err := apply(target, time.Now()); err != nil {
@@ -250,6 +249,9 @@ func addPicture(p Picture) error {
 }
 
 func main() {
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(144 << 20)
+	}
 	root, e := os.UserConfigDir()
 	if e != nil {
 		log.Fatal(e)
@@ -283,6 +285,7 @@ func main() {
 	} else if !os.IsNotExist(err) {
 		log.Fatal(err)
 	}
+	state.initAlbums()
 	syncSchedule(time.Now())
 	runDesktop(hidden)
 }

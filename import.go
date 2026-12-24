@@ -86,6 +86,7 @@ func (p *panel) load(files []string, link string) {
 		return
 	}
 	p.importing = true
+	albumName := p.view
 	p.progress("Поиск изображений…", -1)
 	p.indicator.Show()
 	go func() {
@@ -106,8 +107,11 @@ func (p *panel) load(files []string, link string) {
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			if state.index(pic.ID) < 0 {
-				if err := addPicture(pic); err != nil {
+			a := state.album(albumName)
+			if a.index(pic.ID) < 0 {
+				a.Pictures = append(a.Pictures, pic)
+				state.put(albumName, a)
+				if err := save(); err != nil {
 					record(err)
 				} else {
 					count++

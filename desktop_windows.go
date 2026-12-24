@@ -5,7 +5,6 @@ import (
 	"golang.org/x/image/bmp"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
-	"image/png"
 	"os"
 	"unsafe"
 )
@@ -30,18 +29,13 @@ func autostart(on bool) error {
 	return k.SetStringValue("WallLive", fmt.Sprintf(`"%s" --background`, exe))
 }
 
-func wallpaper(file string) error {
+func installPicture(pic Picture) error {
 	// SPI_SETDESKWALLPAPER accepts a bitmap on all supported Windows versions.
-	src, e := os.Open(file)
+	img, e := pic.load(nil, 0, nil)
 	if e != nil {
 		return e
 	}
-	img, e := png.Decode(src)
-	src.Close()
-	if e != nil {
-		return e
-	}
-	file = path("desktop.bmp")
+	file := path("desktop.bmp")
 	out, e := os.Create(file + ".tmp")
 	if e != nil {
 		return e

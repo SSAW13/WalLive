@@ -8,20 +8,26 @@ import (
 	"github.com/srwiley/oksvg"
 	"github.com/srwiley/rasterx"
 	_ "golang.org/x/image/bmp"
+	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
-	"image/png"
+	_ "image/png"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 )
 
 func decode(data []byte) (img image.Image, err error) {
+	return decodeAt(data, 3840)
+}
+func decodeAt(data []byte, edge int) (img image.Image, err error) {
 	defer func() {
 		if recover() != nil {
 			img = nil
@@ -47,7 +53,10 @@ func decode(data []byte) (img image.Image, err error) {
 	if !(v.W > 0 && v.H > 0) {
 		return nil, errors.New("SVG без размеров")
 	}
-	scale := 3840 / max(v.W, v.H)
+	if edge == 0 {
+		edge = 3840
+	}
+	scale := float64(edge) / max(v.W, v.H)
 	w, h := max(1, int(v.W*scale)), max(1, int(v.H*scale))
 	out := image.NewRGBA(image.Rect(0, 0, w, h))
 	icon.SetTarget(0, 0, float64(w), float64(h))
@@ -72,58 +81,129 @@ func (r *downloadReader) Read(b []byte) (int, error) {
 	return n, e
 }
 
+// Only one full-resolution decoder may hold a source frame at a time.
+var decodeMu sync.Mutex
+
+const thumbEdge = 320
+
 func readWithProgress(src io.Reader, name, link string, report func(int64, int64)) (Picture, error) {
-	p := Picture{Name: filepath.Base(name)}
+	source := name
+	if link != "" {
+		source = link
+	} else {
+		abs, e := filepath.Abs(name)
+		if e != nil {
+			return Picture{}, e
+		}
+		source = abs
+	}
+	p := Picture{Name: filepath.Base(name), Source: source, ID: fmt.Sprintf("%x", sha256.Sum256([]byte(source)))}
 	if link != "" {
 		u, e := url.Parse(link)
 		if e != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-			return p, errors.New("Нужна прямая HTTP(S)-ссылка")
-		}
-		res, e := (&http.Client{Timeout: 25 * time.Second}).Get(u.String())
-		if e != nil {
-			return p, e
-		}
-		defer res.Body.Close()
-		if res.StatusCode != 200 {
-			return p, errors.New(res.Status)
-		}
-		src = res.Body
-		if report != nil {
-			src = &downloadReader{res.Body, 0, res.ContentLength, report}
+			return Picture{}, errors.New("Нужна прямая HTTP(S)-ссылка")
 		}
 		p.Name = filepath.Base(u.Path)
 		if p.Name == "." || p.Name == "/" {
 			p.Name = u.Host
 		}
 	}
+	if thumbnails.get(p.ID) == nil {
+		img, e := p.load(src, thumbEdge, report)
+		if e != nil {
+			return Picture{}, e
+		}
+		thumbnails.put(p.ID, img)
+	}
+	return p, nil
+}
+
+func (p Picture) remote() bool {
+	return strings.HasPrefix(p.Source, "https://") || strings.HasPrefix(p.Source, "http://")
+}
+func (p Picture) file() string {
+	if p.Source == "" {
+		return path(p.ID + ".png")
+	}
+	return p.Source
+}
+func (p Picture) load(src io.Reader, edge int, report func(int64, int64)) (image.Image, error) {
+	if src == nil {
+		if p.remote() {
+			res, e := (&http.Client{Timeout: 25 * time.Second}).Get(p.Source)
+			if e != nil {
+				return nil, errors.New("Не удалось загрузить " + p.Name)
+			}
+			defer res.Body.Close()
+			if res.StatusCode != 200 {
+				return nil, errors.New(res.Status)
+			}
+			src = res.Body
+			if report != nil {
+				src = &downloadReader{res.Body, 0, res.ContentLength, report}
+			}
+		} else {
+			f, e := os.Open(p.file())
+			if e != nil {
+				return nil, e
+			}
+			defer f.Close()
+			src = f
+		}
+	}
+	decodeMu.Lock()
+	defer decodeMu.Unlock()
 	data, e := io.ReadAll(io.LimitReader(src, (32<<20)+1))
 	if e != nil {
-		return p, e
+		return nil, e
 	}
 	if len(data) > 32<<20 {
-		return p, errors.New("Максимум 32 МиБ")
+		return nil, errors.New("Максимум 32 МиБ")
 	}
 	if report != nil {
 		report(-1, 0)
 	}
-	img, e := decode(data)
-	if e != nil {
-		return p, e
+	img, e := decodeAt(data, edge)
+	if e != nil || edge == 0 {
+		return img, e
 	}
-	p.ID = fmt.Sprintf("%x", sha256.Sum256(data))
-	target := path(p.ID + ".png")
-	f, e := os.CreateTemp(dir, "image-")
-	if e != nil {
-		return p, e
+	return reduced(img, edge), nil
+}
+func reduced(img image.Image, edge int) image.Image {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	size := max(w, h)
+	if size <= edge {
+		return img
 	}
-	defer os.Remove(f.Name())
-	e = png.Encode(f, img)
-	closeErr := f.Close()
-	if e != nil {
-		return p, e
+	dst := image.NewRGBA(image.Rect(0, 0, max(1, w*edge/size), max(1, h*edge/size)))
+	draw.ApproxBiLinear.Scale(dst, dst.Bounds(), img, b, draw.Src, nil)
+	return dst
+}
+
+// Bounded FIFO. Canvas widgets never receive the original image.
+type thumbnailCache struct {
+	sync.Mutex
+	items map[string]image.Image
+	keys  []string
+}
+
+var thumbnails = thumbnailCache{items: make(map[string]image.Image)}
+
+func (c *thumbnailCache) get(id string) image.Image {
+	c.Lock()
+	defer c.Unlock()
+	return c.items[id]
+}
+func (c *thumbnailCache) put(id string, img image.Image) {
+	c.Lock()
+	defer c.Unlock()
+	if c.items[id] == nil {
+		if len(c.keys) >= 48 {
+			delete(c.items, c.keys[0])
+			c.keys = c.keys[1:]
+		}
+		c.keys = append(c.keys, id)
 	}
-	if closeErr != nil {
-		return p, closeErr
-	}
-	return p, os.Rename(f.Name(), target)
+	c.items[id] = img
 }

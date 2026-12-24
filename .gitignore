@@ -1,6 +1,28 @@
+# Local builds and installers
 /build/
 /dist/
 /walllive
 *.exe
+*.rpm
+*.deb
+
+# Tests, profiles and logs
+*.test
+*.prof
+*.log
+/coverage.out
+/coverage.html
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+/.aws/
+/.codex/
+/.agents/
+
+# Editors and desktop metadata
 .idea/
 .vscode/
+.DS_Store
+Thumbs.db

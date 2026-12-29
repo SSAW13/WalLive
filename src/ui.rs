@@ -13,6 +13,15 @@ use std::{
 };
 
 pub fn run() -> Result<(), String> {
+    // Wait for the first snapshot before creating a Wayland surface. Once
+    // created, the window must keep dispatching events even if the parent stalls.
+    let mut line = String::new();
+    io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    let (initial, _): (State, bool) = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+    let (commands, outgoing) = mpsc::channel();
+    let writer = thread::spawn(move || write_commands(outgoing, io::stdout().lock()));
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_inner_size([1160., 780.])
@@ -25,10 +34,10 @@ pub fn run() -> Result<(), String> {
             }),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "WallLive",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
             let (tx, rx) = mpsc::channel();
             thread::spawn(move || {
@@ -43,20 +52,40 @@ pub fn run() -> Result<(), String> {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             });
             style(&cc.egui_ctx);
-            let initial = rx.recv()?.0;
-            Ok(Box::new(App::new(initial, rx)))
+            Ok(Box::new(App::new(initial, rx, commands)))
         }),
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string());
+    // Drain queued changes on hide, after the native event loop has exited.
+    writer
+        .join()
+        .map_err(|_| "Ошибка отправки команд")?
+        .map_err(|e| e.to_string())?;
+    result
 }
 
-fn send(cmd: Command) {
-    let _ = writeln!(
-        io::stdout().lock(),
-        "{}",
-        serde_json::to_string(&cmd).unwrap()
-    );
+// The scheduler may still be applying a remote wallpaper. A large import can
+// fill the pipe, so serialization and all writes (including quit) share one FIFO.
+struct Commands(mpsc::Sender<Option<Command>>);
+impl Commands {
+    fn send(&self, command: Command) {
+        let _ = self.0.send(Some(command));
+    }
+    fn quit(&self) {
+        let _ = self.0.send(None);
+    }
 }
+fn write_commands(input: mpsc::Receiver<Option<Command>>, mut out: impl Write) -> io::Result<()> {
+    for command in input {
+        match command {
+            Some(cmd) => writeln!(out, "{}", serde_json::to_string(&cmd)?)?,
+            None => writeln!(out, "quit")?,
+        }
+        out.flush()?;
+    }
+    Ok(())
+}
+
 fn style(ctx: &Context) {
     for theme in [Theme::Light, Theme::Dark] {
         let dark = theme == Theme::Dark;
@@ -161,6 +190,7 @@ enum Dialog {
 }
 type Import = mpsc::Receiver<Result<Vec<Picture>, String>>;
 struct App {
+    commands: Commands,
     state: State,
     rx: mpsc::Receiver<(State, bool)>,
     textures: Textures,
@@ -179,8 +209,13 @@ struct App {
 }
 
 impl App {
-    fn new(state: State, rx: mpsc::Receiver<(State, bool)>) -> Self {
+    fn new(
+        state: State,
+        rx: mpsc::Receiver<(State, bool)>,
+        commands: mpsc::Sender<Option<Command>>,
+    ) -> Self {
         Self {
+            commands: Commands(commands),
             view: state.collection.clone(),
             mode: state.mode.clone(),
             minutes: state.minutes,
@@ -219,22 +254,7 @@ impl App {
             }
             self.state = state;
         }
-        if let Some((collection, rx)) = &self.importing
-            && let Ok(result) = rx.try_recv()
-        {
-            match result {
-                Ok(pictures) if !pictures.is_empty() => {
-                    self.textures = Textures::default();
-                    send(Command::Import {
-                        collection: collection.clone(),
-                        pictures,
-                    })
-                }
-                Ok(_) => {}
-                Err(e) => self.state.message = e,
-            }
-            self.importing = None;
-        }
+        self.poll_import();
         let files = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -246,40 +266,76 @@ impl App {
             self.import(ctx, Some(files), false);
         }
     }
+    fn poll_import(&mut self) {
+        let Some((collection, rx)) = &self.importing else {
+            return;
+        };
+        match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.state.message = "Импорт прерван. Попробуйте ещё раз".into();
+            }
+            Ok(Err(error)) => self.state.message = error,
+            Ok(Ok(pictures)) if !pictures.is_empty() => {
+                if self.state.collection == *collection
+                    || self.state.others.contains_key(collection)
+                {
+                    if self.view == *collection {
+                        self.textures = Textures::default();
+                    }
+                    self.commands.send(Command::Import {
+                        collection: collection.clone(),
+                        pictures,
+                    });
+                } else {
+                    self.state.message = "Коллекция для импорта больше не существует".into();
+                }
+            }
+            Ok(Ok(_)) => {} // Native picker cancelled.
+        }
+        self.importing = None;
+    }
+
     fn import(&mut self, ctx: &Context, files: Option<Vec<String>>, folder: bool) {
-        if self.importing.is_some() {
+        if self.importing.is_some() || self.dialog.is_some() {
             return;
         }
         let (tx, rx) = mpsc::channel();
         self.importing = Some((self.view.clone(), rx));
         let ctx = ctx.clone();
-        thread::spawn(move || {
-            let paths = files.unwrap_or_else(|| {
-                let picker = rfd::FileDialog::new();
-                let paths = if folder {
-                    picker.pick_folder().map(|p| vec![p])
+        if let Err(error) = thread::Builder::new()
+            .name("walllive-import".into())
+            .spawn(move || {
+                let paths = files.unwrap_or_else(|| {
+                    let picker = rfd::FileDialog::new();
+                    let paths = if folder {
+                        picker.pick_folder().map(|p| vec![p])
+                    } else {
+                        picker
+                            .add_filter(
+                                "Изображения",
+                                &["jpg", "jpeg", "png", "bmp", "webp", "gif", "svg"],
+                            )
+                            .pick_files()
+                    };
+                    paths
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect()
+                });
+                let result = if paths.is_empty() {
+                    Ok(vec![])
                 } else {
-                    picker
-                        .add_filter(
-                            "Изображения",
-                            &["jpg", "jpeg", "png", "bmp", "webp", "gif", "svg"],
-                        )
-                        .pick_files()
+                    media::import(paths)
                 };
-                paths
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect()
-            });
-            let result = if paths.is_empty() {
-                Ok(vec![])
-            } else {
-                media::import(paths)
-            };
-            let _ = tx.send(result);
-            ctx.request_repaint();
-        });
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            })
+        {
+            self.importing = None;
+            self.state.message = error.to_string();
+        }
     }
     fn header(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
@@ -321,13 +377,13 @@ impl App {
                     }
                 });
             if theme != self.state.theme {
-                send(Command::Theme(theme));
+                self.commands.send(Command::Theme(theme));
             }
             if ui.button("Скрыть").clicked() {
                 ui.ctx().send_viewport_cmd(ViewportCommand::Close)
             }
             if ui.button("Выйти").clicked() {
-                let _ = writeln!(io::stdout().lock(), "quit");
+                self.commands.quit();
             }
         });
     }
@@ -479,7 +535,7 @@ impl App {
             ui.checkbox(&mut self.auto, "Запускать при входе в систему");
             if primary(ui, "Сохранить настройки", ui.available_width()).clicked()
             {
-                send(Command::Settings {
+                self.commands.send(Command::Settings {
                     collection: self.view.clone(),
                     mode: self.mode.clone(),
                     minutes: self.minutes,
@@ -514,13 +570,13 @@ impl App {
                 if pic.id == self.state.current {
                     ui.colored_label(accent(ui), "Установлено");
                 } else if primary(ui, "Установить", 112.).clicked() {
-                    send(Command::Apply {
+                    self.commands.send(Command::Apply {
                         collection: self.view.clone(),
                         id: pic.id.clone(),
                     });
                 }
                 if arrow(ui, -1.).on_hover_text("Предыдущие обои").clicked() {
-                    send(Command::Previous)
+                    self.commands.send(Command::Previous)
                 }
                 if ui
                     .add_enabled(
@@ -533,10 +589,10 @@ impl App {
                     )
                     .clicked()
                 {
-                    send(Command::Pause)
+                    self.commands.send(Command::Pause)
                 }
                 if arrow(ui, 1.).on_hover_text("Следующие обои").clicked() {
-                    send(Command::Next)
+                    self.commands.send(Command::Next)
                 }
             });
         } else {
@@ -599,7 +655,7 @@ impl App {
                                             self.preview = p.id.clone();
                                         }
                                         if response.double_clicked() {
-                                            send(Command::Apply {
+                                            self.commands.send(Command::Apply {
                                                 collection: self.view.clone(),
                                                 id: p.id.clone(),
                                             });
@@ -618,7 +674,7 @@ impl App {
                                         if let Some(id) = response.dnd_release_payload::<String>()
                                             && *id != p.id
                                         {
-                                            send(Command::Move {
+                                            self.commands.send(Command::Move {
                                                 collection: self.view.clone(),
                                                 id: (*id).clone(),
                                                 target: p.id.clone(),
@@ -638,7 +694,7 @@ impl App {
                                                 .on_hover_text("Убрать из коллекции")
                                                 .clicked()
                                             {
-                                                send(Command::Remove {
+                                                self.commands.send(Command::Remove {
                                                     collection: self.view.clone(),
                                                     id: p.id.clone(),
                                                 });
@@ -697,13 +753,13 @@ impl App {
                 if primary(ui, label, 110.).clicked() {
                     let name = self.entry.trim().to_owned();
                     match kind {
-                        Dialog::Delete => send(Command::Delete(self.view.clone())),
+                        Dialog::Delete => self.commands.send(Command::Delete(self.view.clone())),
                         Dialog::Create => {
                             if name.is_empty() || self.state.names().contains(&name) {
                                 self.state.message = "Введите новое название коллекции".into();
                             } else {
                                 self.created = Some(name.clone());
-                                send(Command::Create {
+                                self.commands.send(Command::Create {
                                     name,
                                     copy_from: self.duplicate.then(|| self.view.clone()),
                                 });
@@ -862,4 +918,116 @@ fn arrow(ui: &mut Ui, direction: f32) -> Response {
         Stroke::new(2_f32, ui.visuals().text_color()),
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app() -> (App, mpsc::Receiver<Option<Command>>) {
+        let (tx, rx) = mpsc::channel();
+        (App::new(State::default(), mpsc::channel().1, tx), rx)
+    }
+
+    fn pending(app: &mut App) -> mpsc::Sender<Result<Vec<Picture>, String>> {
+        let (tx, rx) = mpsc::channel();
+        app.importing = Some((app.view.clone(), rx));
+        tx
+    }
+
+    #[test]
+    fn cancelled_failed_and_disconnected_imports_allow_retry() {
+        let (mut app, commands) = app();
+        let ctx = Context::default();
+        let tx = pending(&mut app);
+        // Repeated clicks or drops must not replace the first receiver.
+        app.import(&ctx, Some(vec![]), false);
+        app.poll_import();
+        assert!(app.importing.is_some());
+        tx.send(Ok(vec![])).unwrap();
+        app.poll_import();
+        assert!(app.importing.is_none());
+        assert!(app.state.message.is_empty());
+
+        pending(&mut app).send(Err("Недоступно".into())).unwrap();
+        app.poll_import();
+        assert_eq!(app.state.message, "Недоступно");
+        assert!(app.importing.is_none());
+        drop(pending(&mut app));
+        app.poll_import();
+        assert!(app.importing.is_none());
+        assert!(app.state.message.contains("прерван"));
+        assert!(commands.try_recv().is_err());
+
+        app.import(&ctx, Some(vec![]), true);
+        assert!(app.importing.is_some());
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while app.importing.is_some() {
+            app.poll_import();
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn import_keeps_original_destination_and_discards_stale_results() {
+        let (mut app, commands) = app();
+        let original = app.view.clone();
+        app.state.others.insert("Другие".into(), Default::default());
+        let tx = pending(&mut app);
+        app.view = "Другие".into();
+        let pic = Picture {
+            id: "p".into(),
+            name: "a.png".into(),
+            source: "/tmp/a.png".into(),
+        };
+        tx.send(Ok(vec![pic.clone(), pic.clone()])).unwrap();
+        app.poll_import();
+        app.poll_import();
+        app.state
+            .execute(commands.try_recv().unwrap().unwrap())
+            .unwrap();
+        assert_eq!(app.state.pictures(&original), std::slice::from_ref(&pic));
+        assert!(app.state.pictures(&app.view).is_empty());
+        let tx = pending(&mut app);
+        app.state.others.clear();
+        tx.send(Ok(vec![pic])).unwrap();
+        app.poll_import();
+        assert!(app.importing.is_none());
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn commands_stay_ordered_while_scheduler_is_busy() {
+        let (tx, rx) = mpsc::channel();
+        let commands = Commands(tx);
+        let (start, wait) = mpsc::sync_channel(0);
+        let worker = thread::spawn(move || {
+            wait.recv().unwrap();
+            let mut out = Vec::new();
+            write_commands(rx, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        });
+        commands.send(Command::Import {
+            collection: "QA".into(),
+            pictures: vec![Picture {
+                source: "a".repeat(256 * 1024),
+                ..Default::default()
+            }],
+        });
+        commands.send(Command::Next);
+        commands.quit();
+        drop(commands);
+        start.send(()).unwrap();
+        let output = worker.join().unwrap();
+        let mut lines = output.lines();
+        assert!(matches!(
+            serde_json::from_str::<Command>(lines.next().unwrap()),
+            Ok(Command::Import { .. })
+        ));
+        assert_eq!(lines.next(), Some("\"Next\""));
+        assert_eq!(lines.next(), Some("quit"));
+        assert!(lines.next().is_none());
+    }
 }
